@@ -436,7 +436,7 @@ impl ChatView {
             dialog.highlight =
                 (dialog.highlight as isize + delta).rem_euclid(count as isize) as usize;
             let row = dialog.row;
-            self.list_state.splice(row..row + 1, 1);
+            self.remeasure_row(row);
         }
         cx.notify();
     }

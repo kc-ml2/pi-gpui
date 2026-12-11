@@ -76,6 +76,7 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 - A context ring next to the model: context used and when pi compacts, prompt cache hit rate and expiry, subscription plan limits, and token totals for the session.
 - Compaction shown in the transcript with token counts and the summary.
 - Command output streams into the transcript while it runs; the log button opens the full output, live or once the command ends, even past pi's 2,000-line cut.
+- Group steps with `⌘⇧G`: a run of tool calls shows as one row with what ran and how long it took, or with what is running now. A click shows the calls. Failed calls, plugin views and questions, and links to other sessions stay visible.
 - Nine built-in theme palettes with light and dark variants, plus your own themes (six colors are enough) and Zed themes.
 - Sessions can be renamed, hidden, closed (⌘W stops their pi, the session stays) or deleted (to the Trash).
 - Updates for pi and its extensions next to the pi version, with versions and whether this app supports the new pi. Applied with pi's own `pi update`, only when you click.
@@ -95,6 +96,7 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 | `⌘⇧C` | Compact the context (also the button next to the context ring) |
 | `⌘⇧M` | Model and thinking level |
 | `⌘⇧E` | Expand or collapse step details |
+| `⌘⇧G` | Group steps: runs of tool calls as one row, or one row per call |
 | `↩` / `⇧↩` | Send / new line (sending while pi works steers it) |
 | `Esc` | Stop the run |
 | `/` | Command menu |

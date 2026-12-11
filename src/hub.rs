@@ -16,7 +16,9 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use crate::chat::{ChatEvent, ChatStatus, ChatView, DetailsExpanded, TreePreviewHeight};
+use crate::chat::{
+    ChatEvent, ChatStatus, ChatView, DetailsExpanded, StepsGrouped, TreePreviewHeight,
+};
 use crate::diff::DiffPanel;
 use crate::dock::{DockSide, Docks, PanelKind};
 use crate::file_tree::{FilesEvent, FilesPanel};
@@ -42,6 +44,7 @@ actions!(
         NewChat,
         CloseChat,
         ToggleDetails,
+        ToggleGroups,
         CancelRename,
         OpenSettings,
         Minimize,
@@ -98,6 +101,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(
             &crate::keys::binding("cmd-shift-e"),
             ToggleDetails,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            &crate::keys::binding("cmd-shift-g"),
+            ToggleGroups,
             Some(KEY_CONTEXT),
         ),
         KeyBinding::new("escape", CancelRename, Some(RENAME_CONTEXT)),
@@ -449,6 +457,8 @@ impl HubView {
         let state_path = state_file_path();
         let expanded = state_path.as_deref().is_some_and(load_expand_details);
         cx.set_global(DetailsExpanded { expanded });
+        let grouped = state_path.as_deref().is_some_and(load_group_steps);
+        cx.set_global(StepsGrouped { grouped });
         cx.set_global(TreePreviewHeight(
             state_path.as_deref().and_then(load_tree_preview_height),
         ));
@@ -725,6 +735,13 @@ impl HubView {
     fn toggle_details(&mut self, _: &ToggleDetails, _: &mut Window, cx: &mut Context<Self>) {
         let expanded = !cx.global::<DetailsExpanded>().expanded;
         cx.set_global(DetailsExpanded { expanded });
+        self.save(cx);
+        cx.notify();
+    }
+
+    fn toggle_groups(&mut self, _: &ToggleGroups, _: &mut Window, cx: &mut Context<Self>) {
+        let grouped = !cx.global::<StepsGrouped>().grouped;
+        cx.set_global(StepsGrouped { grouped });
         self.save(cx);
         cx.notify();
     }
@@ -1666,6 +1683,7 @@ impl HubView {
         let state = json!({
             "version": 1,
             "expandDetails": cx.global::<DetailsExpanded>().expanded,
+            "groupSteps": cx.global::<StepsGrouped>().grouped,
             "treePreviewHeight": cx.global::<TreePreviewHeight>().0,
             "docks": self.docks.to_json(),
             "hiddenSessions": self.hidden_sessions.iter().collect::<Vec<_>>(),
@@ -4840,6 +4858,22 @@ impl HubView {
                             this.toggle_details(&ToggleDetails, window, cx)
                         }))
                     })
+                    .child({
+                        let grouped = cx.global::<StepsGrouped>().grouped;
+                        IconButton::new("toggle-groups", IconName::Fold)
+                            .toggle_state(grouped)
+                            .tooltip(Tooltip::with_keys(
+                                if grouped {
+                                    "Show steps one by one"
+                                } else {
+                                    "Group steps"
+                                },
+                                "⌘⇧G",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_groups(&ToggleGroups, window, cx)
+                            }))
+                    })
                     .children(self.render_dock_toggle(DockSide::Right, cx))
                     .when(!cfg!(target_os = "macos"), |this| {
                         this.child(
@@ -5059,6 +5093,7 @@ impl Render for HubView {
             .on_action(cx.listener(Self::close_active_chat))
             .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::toggle_details))
+            .on_action(cx.listener(Self::toggle_groups))
             .on_action(cx.listener(Self::select_session))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_session_search))
@@ -5323,6 +5358,15 @@ fn load_expand_details(path: &Path) -> bool {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|state| state["expandDetails"].as_bool())
+        .unwrap_or(false)
+}
+
+/// Steps are shown one by one unless the user grouped them last time.
+fn load_group_steps(path: &Path) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|state| state["groupSteps"].as_bool())
         .unwrap_or(false)
 }
 

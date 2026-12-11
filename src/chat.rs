@@ -11,7 +11,7 @@ mod slash;
 mod tree;
 mod usage;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -175,6 +175,15 @@ pub struct DetailsExpanded {
 }
 
 impl Global for DetailsExpanded {}
+
+/// Whether runs of tool calls show as one group row in every chat, for
+/// reading the conversation without the step by step. Toggled from the
+/// title bar and remembered by the hub.
+pub struct StepsGrouped {
+    pub grouped: bool,
+}
+
+impl Global for StepsGrouped {}
 
 /// The height the user dragged the preview in the session tree to, for all
 /// chats; `None` until then (the preview is as tall as its text, up to a
@@ -370,6 +379,80 @@ enum Row {
     Dialog(dialog::DialogRow),
 }
 
+/// One entry of the transcript list: a row, or a run of tool calls behind a
+/// group row. Rows are append-only and only change in place, so the items
+/// before a changed row stay where they are (see `refold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    Row(usize),
+    /// The tool calls `first..first + count`.
+    Group {
+        first: usize,
+        count: usize,
+    },
+}
+
+impl Item {
+    /// The last row the item shows.
+    fn last_row(self) -> usize {
+        match self {
+            Self::Row(row) => row,
+            Self::Group { first, count } => first + count.saturating_sub(1),
+        }
+    }
+}
+
+/// Appends to `items` what the list shows for the rows `from..`: one item
+/// per row, and one for each run of rows flagged in `folded`.
+fn scan_rows(folded: &[bool], from: usize, items: &mut Vec<Item>) {
+    let mut row = from;
+    while row < folded.len() {
+        if folded[row] {
+            let first = row;
+            while row < folded.len() && folded[row] {
+                row += 1;
+            }
+            items.push(Item::Group {
+                first,
+                count: row - first,
+            });
+        } else {
+            items.push(Item::Row(row));
+            row += 1;
+        }
+    }
+}
+
+/// Builds `items` again for the rows from `from` on: the first row that
+/// changed or was appended. Items before the result show the same rows as
+/// before; the result is the range of old items whose heights are no longer
+/// known, up to the old length.
+fn refold(items: &mut Vec<Item>, folded: &[bool], from: usize) -> std::ops::Range<usize> {
+    let old_len = items.len();
+    let mut start = items.partition_point(|item| item.last_row() < from);
+    let mut first = from;
+    if let Some(Item::Group { first: earlier, .. }) = items.get(start) {
+        // The row sits in a group that may now end before it or split there.
+        first = *earlier;
+    } else if let Some(Item::Group { first: earlier, .. }) =
+        start.checked_sub(1).and_then(|at| items.get(at))
+    {
+        // Or the group before it may now run on into the row.
+        start -= 1;
+        first = *earlier;
+    }
+    let mut rebuilt = Vec::new();
+    scan_rows(folded, first, &mut rebuilt);
+    let same = rebuilt
+        .iter()
+        .zip(&items[start..])
+        .take_while(|(new, old)| new == old)
+        .count();
+    items.truncate(start);
+    items.append(&mut rebuilt);
+    start + same..old_len
+}
+
 /// A fork in progress: pi forks only from a user message, so a fork from
 /// any other item continues after its turn (or clones the whole branch when
 /// it is in the last turn).
@@ -457,6 +540,15 @@ pub struct ChatView {
     picker_closed_at: Option<Instant>,
     running: bool,
     rows: Vec<Row>,
+    /// What the list shows: each row, or a run of tool calls as one item.
+    items: Vec<Item>,
+    /// Whether each row sits in a group row (only tool calls can).
+    folded: Vec<bool>,
+    /// First rows of the groups the user opened. Kept in the view so they
+    /// survive scrolling the virtualized list.
+    open_groups: HashSet<usize>,
+    /// The global `StepsGrouped`, kept here for the list bookkeeping.
+    grouped: bool,
     list_state: ListState,
     active_assistant: Option<usize>,
     tool_rows: HashMap<String, usize>,
@@ -472,6 +564,7 @@ pub struct ChatView {
     /// Links can open once their project is added to the sidebar.
     _projects_subscription: Subscription,
     _details_subscription: Subscription,
+    _groups_subscription: Subscription,
     /// Fonts and the theme change row heights and colors: re-measure.
     _appearance_subscriptions: [Subscription; 2],
     /// Parsed answer per assistant row, keyed by a hash of its text.
@@ -537,19 +630,25 @@ impl ChatView {
                     _ => {}
                 }
             }
-            this.list_state.reset(this.rows.len());
+            this.reset_list();
             cx.notify();
         });
         let appearance_subscriptions = [
             cx.observe_global::<crate::settings::Settings>(|this, cx| {
-                this.list_state.reset(this.rows.len());
+                this.reset_list();
                 cx.notify();
             }),
             cx.observe_global::<crate::ui::Theme>(|this, cx| {
-                this.list_state.reset(this.rows.len());
+                this.reset_list();
                 cx.notify();
             }),
         ];
+        // Grouping changes which rows the list shows, and every height.
+        let groups_subscription = cx.observe_global::<StepsGrouped>(|this, cx| {
+            this.grouped = cx.global::<StepsGrouped>().grouped;
+            this.reset_list();
+            cx.notify();
+        });
         let focus_handle = cx.focus_handle();
         // Relative file links in answers point into the project.
         let link_base = workspace.clone();
@@ -598,6 +697,12 @@ impl ChatView {
             picker_closed_at: None,
             running: false,
             rows: Vec::new(),
+            items: Vec::new(),
+            folded: Vec::new(),
+            open_groups: HashSet::new(),
+            grouped: cx
+                .try_global::<StepsGrouped>()
+                .is_some_and(|steps| steps.grouped),
             list_state: ListState::new(0, ListAlignment::Bottom, px(LIST_OVERDRAW)),
             active_assistant: None,
             tool_rows: HashMap::new(),
@@ -611,6 +716,7 @@ impl ChatView {
             link_states: HashMap::new(),
             _projects_subscription: cx.observe_global::<KnownProjects>(|_, cx| cx.notify()),
             _details_subscription: details_subscription,
+            _groups_subscription: groups_subscription,
             _appearance_subscriptions: appearance_subscriptions,
             markdown_cache: HashMap::new(),
             selection,
@@ -856,7 +962,9 @@ impl ChatView {
             let at = text.find(line.as_str())?;
             Some((index, at as f32 / text.len().max(1) as f32))
         });
-        if let Some((item_ix, share)) = found {
+        if let Some((row, share)) = found
+            && let Some(item_ix) = self.item_of_row(row)
+        {
             self.list_state.scroll_to(gpui::ListOffset {
                 item_ix,
                 offset_in_item: px(0.),
@@ -915,6 +1023,9 @@ impl ChatView {
         self.log_viewer = None;
         self.model_picker = None;
         self.rows.clear();
+        self.items.clear();
+        self.folded.clear();
+        self.open_groups.clear();
         self.tool_rows.clear();
         self.active_assistant = None;
         self.markdown_cache.clear();
@@ -922,7 +1033,7 @@ impl ChatView {
             .update(cx, |selection, cx| selection.clear(cx));
         self.list_state.reset(0);
         self.start_process(cx);
-        self.list_state.reset(self.rows.len());
+        self.reset_list();
     }
 
     fn start_process(&mut self, cx: &mut Context<Self>) {
@@ -1042,7 +1153,8 @@ impl ChatView {
                 self.pending_prompt = true;
                 self.composer.update(cx, |composer, cx| composer.clear(cx));
                 // Sending is an explicit "show me the latest": re-enter follow mode.
-                self.list_state.reset(self.rows.len());
+                self.sync_list(previous_len, Vec::new());
+                self.list_state.reset(self.items.len());
                 cx.emit(ChatEvent::Changed);
             }
             Err(error) => {
@@ -1098,7 +1210,7 @@ impl ChatView {
         }
         self.inspect_new_links(cx);
         if std::mem::take(&mut self.needs_list_reset) {
-            self.list_state.reset(self.rows.len());
+            self.reset_list();
             self.apply_reveal();
         } else {
             self.sync_list(previous_len, changed);
@@ -1112,19 +1224,108 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Tells the list which rows need re-measuring: changed existing rows are
-    /// replaced one-for-one, new rows are appended. Never resets the list, so
-    /// the reader's scroll position survives streaming.
+    /// Tells the list which items need re-measuring: changed existing rows
+    /// are replaced one-for-one, new rows are appended, and a row that joins
+    /// or leaves a group takes its neighbours' place. Never resets the list,
+    /// so the reader's scroll position survives streaming.
     fn sync_list(&mut self, previous_len: usize, mut changed: Vec<usize>) {
         changed.sort_unstable();
         changed.dedup();
-        for index in changed.into_iter().filter(|index| *index < previous_len) {
-            self.list_state.splice(index..index + 1, 1);
+        self.folded.resize(self.rows.len(), false);
+        for &row in &changed {
+            if row < self.rows.len() {
+                self.folded[row] = self.folds(row);
+            }
         }
-        if self.rows.len() > previous_len {
-            self.list_state
-                .splice(previous_len..previous_len, self.rows.len() - previous_len);
+        for row in previous_len..self.rows.len() {
+            self.folded[row] = self.folds(row);
         }
+        let appended = self.rows.len().saturating_sub(previous_len);
+        if !self.grouped {
+            for index in changed.iter().filter(|index| **index < previous_len) {
+                self.list_state.splice(*index..*index + 1, 1);
+            }
+            self.items
+                .extend((previous_len..self.rows.len()).map(Item::Row));
+            if appended > 0 {
+                self.list_state.splice(previous_len..previous_len, appended);
+            }
+            return;
+        }
+        // Before the first row that changed, every item is as it was.
+        let first = changed
+            .iter()
+            .copied()
+            .filter(|row| *row < previous_len)
+            .min()
+            .unwrap_or(previous_len);
+        let replaced = refold(&mut self.items, &self.folded, first);
+        let added = self.items.len() - replaced.start;
+        if !replaced.is_empty() || added > 0 {
+            self.list_state.splice(replaced.clone(), added);
+        }
+        // Rows that changed inside the items before them.
+        for row in changed {
+            if let Some(item) = self.item_of_row(row)
+                && item < replaced.start
+            {
+                self.list_state.splice(item..item + 1, 1);
+            }
+        }
+    }
+
+    /// Whether the tool call in `row` sits in a group: steps are grouped,
+    /// the call did not fail, and nothing in it waits for the user or stays
+    /// to be seen.
+    fn folds(&self, row: usize) -> bool {
+        match self.rows.get(row) {
+            Some(Row::Tool {
+                status,
+                view,
+                links,
+                ..
+            }) if self.grouped => {
+                *status != ToolStatus::Failed
+                    && view.is_none()
+                    && links.is_empty()
+                    && !self
+                        .prompt_fields
+                        .iter()
+                        .any(|field| self.tool_rows.get(field.call_id.as_ref()) == Some(&row))
+            }
+            _ => false,
+        }
+    }
+
+    /// The list item that shows `row`: its own, or the group it sits in.
+    fn item_of_row(&self, row: usize) -> Option<usize> {
+        let index = self.items.partition_point(|item| item.last_row() < row);
+        self.items.get(index).map(|_| index)
+    }
+
+    /// Row `row` changed height.
+    fn remeasure_row(&mut self, row: usize) {
+        if let Some(item) = self.item_of_row(row) {
+            self.list_state.splice(item..item + 1, 1);
+        }
+    }
+
+    /// Builds the list over again: rows were replaced, or every height may
+    /// have changed.
+    fn reset_list(&mut self) {
+        self.folded = (0..self.rows.len()).map(|row| self.folds(row)).collect();
+        self.items.clear();
+        scan_rows(&self.folded, 0, &mut self.items);
+        self.list_state.reset(self.items.len());
+    }
+
+    /// Opens or closes the group that starts at `first`.
+    fn toggle_group(&mut self, first: usize, cx: &mut Context<Self>) {
+        if !self.open_groups.remove(&first) {
+            self.open_groups.insert(first);
+        }
+        self.remeasure_row(first);
+        cx.notify();
     }
 
     fn apply_record(&mut self, record: &Value, changed: &mut Vec<usize>, cx: &mut Context<Self>) {
@@ -1802,14 +2003,14 @@ impl ChatView {
             *tokens_before = result["tokensBefore"].as_u64();
             *tokens_after = result["estimatedTokensAfter"].as_u64();
         }
-        self.list_state.splice(index..index + 1, 1);
+        self.remeasure_row(index);
         Some(index)
     }
 
     fn toggle_summary(&mut self, row: usize, cx: &mut Context<Self>) {
         if let Some(Row::Summary { expanded, .. }) = self.rows.get_mut(row) {
             *expanded = !*expanded;
-            self.list_state.splice(row..row + 1, 1);
+            self.remeasure_row(row);
             cx.notify();
         }
     }
@@ -1818,11 +2019,15 @@ impl ChatView {
     fn reload_transcript(&mut self, cx: &mut Context<Self>) {
         self.log_viewer = None;
         self.rows.clear();
+        self.items.clear();
+        self.folded.clear();
+        self.open_groups.clear();
         self.tool_rows.clear();
         self.active_assistant = None;
         self.markdown_cache.clear();
         self.selection
             .update(cx, |selection, cx| selection.clear(cx));
+        self.list_state.reset(0);
         self.loading_history = true;
         self.needs_list_reset = true;
         self.forked = true;
@@ -2253,7 +2458,7 @@ impl ChatView {
         {
             let open = thought_overrides.get(&thought).copied().unwrap_or(default);
             thought_overrides.insert(thought, !open);
-            self.list_state.splice(row..row + 1, 1);
+            self.remeasure_row(row);
             cx.notify();
         }
     }
@@ -2262,7 +2467,7 @@ impl ChatView {
         let default = details_expanded(cx);
         if let Some(Row::Tool { expanded, .. }) = self.rows.get_mut(row) {
             *expanded = Some(!expanded.unwrap_or(default));
-            self.list_state.splice(row..row + 1, 1);
+            self.remeasure_row(row);
             cx.notify();
         }
     }
@@ -2623,6 +2828,170 @@ impl ChatView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// One entry of the list: a row, or a group row with the tool calls it
+    /// stands for once the user opens it.
+    fn render_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.items.get(index).copied() {
+            Some(Item::Row(row)) => self.render_row(row, window, cx),
+            Some(Item::Group { first, count }) => self.render_group(first, count, window, cx),
+            None => div().into_any_element(),
+        }
+    }
+
+    /// Tool calls behind one row: what ran and how long it took, or what is
+    /// still running. It has the frame of a tool call, so it reads as one.
+    fn render_group(
+        &mut self,
+        first: usize,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(rows) = self.rows.get(first..first + count) else {
+            return div().into_any_element();
+        };
+        let colors = cx.theme().colors.clone();
+        let mut names: Vec<(&str, usize)> = Vec::new();
+        let mut running = None;
+        let mut finished = 0usize;
+        let mut duration_ms = 0u64;
+        for row in rows {
+            let Row::Tool {
+                name, status, log, ..
+            } = row
+            else {
+                continue;
+            };
+            match names.iter_mut().find(|(seen, _)| *seen == name.as_str()) {
+                Some((_, times)) => *times += 1,
+                None => names.push((name.as_str(), 1)),
+            }
+            match status {
+                ToolStatus::Running => running = Some(name.clone()),
+                ToolStatus::Done => {
+                    finished += 1;
+                    duration_ms += log.duration_ms.unwrap_or(0);
+                }
+                ToolStatus::Failed => {}
+            }
+        }
+        let kinds = names.len();
+        let (title, detail) = match &running {
+            Some(name) => (
+                format!("Running {name}"),
+                format!("{finished} of {count} done"),
+            ),
+            None => {
+                let listed: Vec<String> = names
+                    .iter()
+                    .take(4)
+                    .map(|(name, times)| {
+                        if *times > 1 {
+                            format!("{name} ×{times}")
+                        } else {
+                            name.to_string()
+                        }
+                    })
+                    .collect();
+                let mut detail = listed.join(", ");
+                if kinds > listed.len() {
+                    detail.push_str(&format!(" +{} more", kinds - listed.len()));
+                }
+                (steps_label(count), detail)
+            }
+        };
+        let status_icon = match &running {
+            Some(_) => Spinner::new()
+                .size(IconSize::XSmall)
+                .color(Color::Accent)
+                .into_any_element(),
+            None => Icon::new(IconName::Check)
+                .size(IconSize::XSmall)
+                .color(Color::Success)
+                .into_any_element(),
+        };
+        let open = self.open_groups.contains(&first);
+        div()
+            .id(("group", first))
+            .w_full()
+            .flex()
+            .justify_center()
+            .px(px(ROW_GUTTER))
+            .py(px(6.))
+            .child(
+                v_flex()
+                    .w_full()
+                    .when_some(
+                        crate::settings::Settings::get(cx).content_max_width,
+                        |this, width| this.max_w(px(width)),
+                    )
+                    .child(
+                        h_flex()
+                            .id(("step-group", first))
+                            .gap(px(6.))
+                            .h(px(28.))
+                            .pl(px(8.))
+                            .pr(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(colors.border_variant)
+                            .bg(colors.panel_background)
+                            .hover(|style| style.bg(colors.ghost_element_hover))
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_group(first, cx)),
+                            )
+                            .child(status_icon)
+                            .child(
+                                Icon::new(IconName::Tool)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Label::new(title)
+                                    .size(LabelSize::Small)
+                                    .weight(FontWeight::MEDIUM),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Label::new(detail)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                            )
+                            .when(running.is_none() && duration_ms > 0, |this| {
+                                this.child(
+                                    Label::new(format_duration(duration_ms))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Placeholder),
+                                )
+                            })
+                            .child(disclosure_button(
+                                ("group-disclosure", first),
+                                open,
+                                "the steps",
+                                cx.listener(move |this, _, _, cx| {
+                                    // The row around the button toggles too.
+                                    cx.stop_propagation();
+                                    this.toggle_group(first, cx)
+                                }),
+                            )),
+                    )
+                    .when(open, |this| {
+                        this.children(
+                            (first..first + count).map(|row| self.render_row(row, window, cx)),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     fn render_row(
@@ -3690,7 +4059,7 @@ impl Render for ChatView {
                 .child(
                     list(
                         self.list_state.clone(),
-                        cx.processor(|this, index, window, cx| this.render_row(index, window, cx)),
+                        cx.processor(|this, index, window, cx| this.render_item(index, window, cx)),
                     )
                     .size_full(),
                 )
@@ -4262,6 +4631,14 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
+/// The title of a group row: `1 step` or `3 steps`.
+fn steps_label(count: usize) -> String {
+    match count {
+        1 => "1 step".to_string(),
+        count => format!("{count} steps"),
+    }
+}
+
 fn truncate_chars(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((index, _)) => format!("{}…", &text[..index]),
@@ -4286,6 +4663,82 @@ mod tests {
         assert_eq!(format_duration(850), "850 ms");
         assert_eq!(format_duration(4_210), "4.2 s");
         assert_eq!(format_duration(185_000), "3 m 05 s");
+    }
+
+    #[test]
+    fn runs_of_steps_form_groups() {
+        let folded = [false, true, true, false, true, false];
+        let mut items = Vec::new();
+        scan_rows(&folded, 0, &mut items);
+        assert_eq!(
+            items,
+            vec![
+                Item::Row(0),
+                Item::Group { first: 1, count: 2 },
+                Item::Row(3),
+                Item::Group { first: 4, count: 1 },
+                Item::Row(5),
+            ]
+        );
+        assert_eq!(steps_label(1), "1 step");
+        assert_eq!(steps_label(3), "3 steps");
+    }
+
+    #[test]
+    fn a_new_step_joins_the_group_before_it() {
+        let mut folded = vec![false, false, true, true];
+        let mut items = Vec::new();
+        scan_rows(&folded, 0, &mut items);
+        folded.push(true);
+        folded.push(true);
+        // Rows 4 and 5 are appended: the group grows, nothing before it moves.
+        assert_eq!(refold(&mut items, &folded, 4), 2..3);
+        assert_eq!(
+            items,
+            vec![
+                Item::Row(0),
+                Item::Row(1),
+                Item::Group { first: 2, count: 4 }
+            ]
+        );
+        // A row that stays on its own adds one item at the end.
+        folded.push(false);
+        assert_eq!(refold(&mut items, &folded, 6), 3..3);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[3], Item::Row(6));
+    }
+
+    #[test]
+    fn a_failed_step_leaves_its_group_and_splits_it() {
+        let mut folded = vec![false, true, true, true, false];
+        let mut items = Vec::new();
+        scan_rows(&folded, 0, &mut items);
+        // Row 2 fails: the group before it ends there, and a new one starts after.
+        folded[2] = false;
+        assert_eq!(refold(&mut items, &folded, 2), 1..3);
+        assert_eq!(
+            items,
+            vec![
+                Item::Row(0),
+                Item::Group { first: 1, count: 1 },
+                Item::Row(2),
+                Item::Group { first: 3, count: 1 },
+                Item::Row(4),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_change_that_keeps_the_layout_moves_nothing() {
+        let folded = vec![false, true, true];
+        let mut items = Vec::new();
+        scan_rows(&folded, 0, &mut items);
+        // Output arrives for row 2: the group is the same, only its height changes.
+        assert_eq!(refold(&mut items, &folded, 2), 2..2);
+        assert_eq!(
+            items,
+            vec![Item::Row(0), Item::Group { first: 1, count: 2 }]
+        );
     }
 
     use super::*;

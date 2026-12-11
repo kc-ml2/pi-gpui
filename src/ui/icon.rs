@@ -61,6 +61,7 @@ icons! {
     Fork => "fork",
     Rewind => "rewind",
     FolderOpen => "folder_open",
+    Fold => "fold",
     Info => "info",
     LoadCircle => "load_circle",
     Maximize => "maximize",

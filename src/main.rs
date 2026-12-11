@@ -24,6 +24,7 @@ mod pi_updates;
 mod platform;
 mod plugins;
 mod pty;
+mod routines;
 mod selectable;
 mod session_links;
 mod session_search;

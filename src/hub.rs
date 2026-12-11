@@ -29,6 +29,7 @@ use crate::plugins::{
     CommandContext, PluginEvent, PluginRegistry, PluginReply, PluginRequest, PluginSetting,
     RunPluginCommand, SettingKind,
 };
+use crate::routines::{self, Command, Routine};
 use crate::sessions::{self, SessionSummary};
 use crate::settings::{self, BuiltinTheme, Settings, ThemeChoice, ThemeMode};
 use crate::text_input::TextInput;
@@ -83,6 +84,8 @@ const TAB_BAR_HEIGHT: f32 = 34.;
 const SESSIONS_PER_WORKSPACE: usize = 20;
 /// How long the first sessions wait for plugin manifests to be read.
 const PLUGIN_LOAD_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+/// Longest wait before the routine timer is set again.
+const ROUTINE_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24 * 7);
 /// Our own title bar replaces the native one (see `main.rs`). The traffic
 /// lights are placed at (12, 11) so they sit centered in this height.
 pub const TITLE_BAR_HEIGHT: f32 = 38.;
@@ -191,6 +194,8 @@ struct SessionRow {
     /// "3h" for listed sessions.
     age: Option<String>,
     hidden: bool,
+    /// The routine that runs in this session, if any.
+    routine: Option<Routine>,
 }
 
 struct SessionMenu {
@@ -229,6 +234,8 @@ struct SettingsPage {
 
 struct OpenChat {
     view: Entity<ChatView>,
+    /// Opened for a routine's run, not by the user: closed when the run ends.
+    opened_for_routine: bool,
     _subscription: Subscription,
 }
 
@@ -398,6 +405,12 @@ pub struct HubView {
     _check_task: Task<()>,
     _prompt_task: Task<()>,
     _open_task: Task<()>,
+    /// Routines that run a prompt in a session again and again.
+    routines: Vec<Routine>,
+    /// A command to type into a session once it is opened ("Add routine…").
+    pending_command: Option<(PathBuf, String)>,
+    /// Waits for the first routine to be due.
+    _routine_task: Task<()>,
     /// Checking pi before every open session gets a fresh pi.
     reloading_sessions: bool,
     _reload_task: Task<()>,
@@ -567,6 +580,9 @@ impl HubView {
             _check_task: Task::ready(()),
             _prompt_task: Task::ready(()),
             _open_task: Task::ready(()),
+            routines: Vec::new(),
+            pending_command: None,
+            _routine_task: Task::ready(()),
             reloading_sessions: false,
             _reload_task: Task::ready(()),
             _save_task: Task::ready(()),
@@ -616,6 +632,12 @@ impl HubView {
                 Color::Default,
             ));
         }
+        this.routines = this
+            .state_path
+            .as_deref()
+            .map(load_routines)
+            .unwrap_or_default();
+        this.arm_routines(cx);
         this
     }
 
@@ -743,6 +765,316 @@ impl HubView {
         let grouped = !cx.global::<StepsGrouped>().grouped;
         cx.set_global(StepsGrouped { grouped });
         self.save(cx);
+        cx.notify();
+    }
+
+    /// Waits until the first routine is due, then runs the ones that are.
+    /// Setting the task again is how a change moves the wait.
+    fn arm_routines(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .routines
+            .iter()
+            .filter(|routine| self.routine_is_live(routine))
+            .map(Routine::next_run)
+            .min();
+        self._routine_task = cx.spawn(async move |this, cx| {
+            match next {
+                // Long waits are renewed before they could overflow a clock.
+                Some(next) => {
+                    let wait = next
+                        .duration_since(std::time::SystemTime::now())
+                        .unwrap_or_default()
+                        .min(ROUTINE_WAIT_CAP);
+                    cx.background_executor().timer(wait).await;
+                }
+                None => std::future::pending().await,
+            }
+            this.update(cx, |this, cx| this.run_due_routines(cx)).ok();
+        });
+    }
+
+    /// Whether `routine` can run: it is not paused and its project is in the
+    /// sidebar.
+    fn routine_is_live(&self, routine: &Routine) -> bool {
+        !routine.paused
+            && self
+                .workspaces
+                .iter()
+                .any(|entry| entry.path == routine.workspace)
+    }
+
+    fn run_due_routines(&mut self, cx: &mut Context<Self>) {
+        let now = routines::now_ms();
+        let due: Vec<PathBuf> = self
+            .routines
+            .iter()
+            .filter(|routine| self.routine_is_live(routine))
+            .filter(|routine| routine.is_due(now))
+            .map(|routine| routine.session.clone())
+            .collect();
+        for session in due {
+            self.run_routine(&session, cx);
+        }
+        self.arm_routines(cx);
+    }
+
+    /// A routine's run: its prompt goes to its session, which is opened for
+    /// it when it is closed. The next run counts from now whether this one
+    /// starts or not; one that cannot start is skipped, not queued.
+    fn run_routine(&mut self, session: &Path, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .routines
+            .iter()
+            .position(|routine| routine.session == session)
+        else {
+            return;
+        };
+        self.routines[index].since = routines::now_ms();
+        let routine = self.routines[index].clone();
+        if let Some(view) = self.open_chat_for(&routine.workspace, session, cx) {
+            self.send_routine(&view, index, cx);
+            return;
+        }
+        // Closed: pi is started on it unless another app holds the session.
+        let lease = cx.background_spawn({
+            let session = session.to_path_buf();
+            async move { sessions::foreign_lease_holder(&session) }
+        });
+        let (workspace, session) = (routine.workspace.clone(), routine.session.clone());
+        // Each run opens its session on its own: storing the task would
+        // cancel the run of a routine that is due at the same moment.
+        cx.spawn(async move |this, cx| {
+            let holder = lease.await;
+            this.update(cx, |this, cx| {
+                let Some(index) = this
+                    .routines
+                    .iter()
+                    .position(|routine| routine.session == session)
+                else {
+                    return;
+                };
+                match holder {
+                    Some(holder) => {
+                        this.routine_skipped(index, format!("the session is open in {holder}"), cx)
+                    }
+                    None => {
+                        let view =
+                            this.start_chat_with(&workspace, Some(session.clone()), false, cx);
+                        let Some(view) = view else {
+                            this.routine_skipped(index, "pi is not ready".to_string(), cx);
+                            return;
+                        };
+                        if let Some(chat) = this
+                            .entry_mut(&workspace)
+                            .and_then(|entry| entry.chats.iter_mut().find(|chat| chat.view == view))
+                        {
+                            chat.opened_for_routine = true;
+                        }
+                        this.send_routine(&view, index, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The open chat of `session`, when the session is open.
+    fn open_chat_for(
+        &self,
+        workspace: &Path,
+        session: &Path,
+        cx: &App,
+    ) -> Option<Entity<ChatView>> {
+        self.workspaces
+            .iter()
+            .filter(|entry| entry.path == workspace)
+            .flat_map(|entry| entry.chats.iter())
+            .find(|chat| chat.view.read(cx).session_file() == Some(session))
+            .map(|chat| chat.view.clone())
+    }
+
+    fn send_routine(&mut self, view: &Entity<ChatView>, index: usize, cx: &mut Context<Self>) {
+        let Some(prompt) = self
+            .routines
+            .get(index)
+            .map(|routine| routine.prompt.clone())
+        else {
+            return;
+        };
+        match view.update(cx, |chat, cx| chat.send_text(&prompt, cx)) {
+            Ok(()) => {
+                let now = routines::now_ms();
+                if let Some(routine) = self.routines.get_mut(index) {
+                    routine.last_run = Some(now);
+                }
+                self.save(cx);
+            }
+            Err(reason) => self.routine_skipped(index, reason, cx),
+        }
+    }
+
+    fn routine_skipped(&mut self, index: usize, reason: String, cx: &mut Context<Self>) {
+        let prompt = self
+            .routines
+            .get(index)
+            .map(|routine| sessions::one_line(&routine.prompt, 40))
+            .unwrap_or_default();
+        self.notice = Some((
+            format!("Routine \"{prompt}\" was not run: {reason}."),
+            Color::Warning,
+        ));
+        cx.notify();
+    }
+
+    fn set_routine_paused(&mut self, session: &Path, paused: bool, cx: &mut Context<Self>) {
+        let Some(routine) = self
+            .routines
+            .iter_mut()
+            .find(|routine| routine.session == session)
+        else {
+            return;
+        };
+        routine.paused = paused;
+        routine.since = routines::now_ms();
+        self.notice = Some((
+            if paused {
+                "Routine paused.".to_string()
+            } else {
+                format!(
+                    "Routine resumed: next run {}.",
+                    routines::countdown(routine.next_run())
+                )
+            },
+            Color::Default,
+        ));
+        self.save(cx);
+        self.arm_routines(cx);
+    }
+
+    /// "Add routine…": shows the session with `/routine` typed, to be finished.
+    fn start_routine(&mut self, row: SessionRow, cx: &mut Context<Self>) {
+        const START: &str = "/routine ";
+        match (row.open_chat.clone(), row.file.clone()) {
+            (Some(view), _) => {
+                self.activate(view.clone(), cx);
+                view.update(cx, |chat, cx| chat.type_command(START, cx));
+            }
+            (None, Some(file)) => {
+                self.pending_command = Some((file.clone(), START.to_string()));
+                self.open_session(&row.workspace, file, cx);
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// `/routine …` in `chat`: sets, changes or reports the routine of its session.
+    fn routine_command(
+        &mut self,
+        chat: &Entity<ChatView>,
+        arguments: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let session = chat.read(cx).session_file().map(Path::to_path_buf);
+        let workspace = chat.read(cx).workspace().to_path_buf();
+        let at = |this: &Self| {
+            this.routines
+                .iter()
+                .position(|routine| Some(routine.session.as_path()) == session.as_deref())
+        };
+        let outcome = match routines::parse(arguments) {
+            Err(usage) => Err(usage),
+            Ok(Command::Status) => match at(self) {
+                Some(index) => {
+                    let routine = &self.routines[index];
+                    Ok(if routine.paused {
+                        format!(
+                            "Routine: {}. Paused; /routine resume starts it again.",
+                            routine.schedule.label()
+                        )
+                    } else {
+                        format!(
+                            "Routine: {}. Next run {}.",
+                            routine.schedule.label(),
+                            routines::countdown(routine.next_run())
+                        )
+                    })
+                }
+                None => Err(
+                    "This session has no routine. Try /routine daily 09:00 <prompt>.".to_string(),
+                ),
+            },
+            Ok(command) => match session.clone() {
+                None => Err(
+                    "A routine needs a saved session. Send a message in this session first."
+                        .to_string(),
+                ),
+                Some(file) => {
+                    let now = routines::now_ms();
+                    match command {
+                        Command::Set { schedule, prompt } => {
+                            match at(self) {
+                                Some(index) => {
+                                    let routine = &mut self.routines[index];
+                                    routine.schedule = schedule;
+                                    routine.prompt = prompt;
+                                    routine.paused = false;
+                                    routine.since = now;
+                                }
+                                None => self.routines.push(Routine {
+                                    workspace,
+                                    session: file.clone(),
+                                    prompt,
+                                    schedule,
+                                    paused: false,
+                                    last_run: None,
+                                    since: now,
+                                }),
+                            }
+                            Ok(format!(
+                                "Routine set: {}. Next run {}.",
+                                schedule.label(),
+                                routines::countdown(schedule.next(routines::system_time(now)))
+                            ))
+                        }
+                        Command::Pause => {
+                            match at(self).and_then(|index| self.routines.get_mut(index)) {
+                                Some(routine) => {
+                                    routine.paused = true;
+                                    Ok("Routine paused.".to_string())
+                                }
+                                None => Err("This session has no routine.".to_string()),
+                            }
+                        }
+                        Command::Resume => {
+                            match at(self).and_then(|index| self.routines.get_mut(index)) {
+                                Some(routine) => {
+                                    routine.paused = false;
+                                    routine.since = now;
+                                    Ok(format!(
+                                        "Routine resumed: {}. Next run {}.",
+                                        routine.schedule.label(),
+                                        routines::countdown(routine.next_run())
+                                    ))
+                                }
+                                None => Err("This session has no routine.".to_string()),
+                            }
+                        }
+                        Command::Remove => {
+                            self.routines.retain(|routine| routine.session != file);
+                            Ok("Routine removed.".to_string())
+                        }
+                        Command::Status => unreachable!("handled above"),
+                    }
+                }
+            },
+        };
+        self.notice = Some(match outcome {
+            Ok(message) => (message, Color::Default),
+            Err(message) => (message, Color::Warning),
+        });
+        self.save(cx);
+        self.arm_routines(cx);
         cx.notify();
     }
 
@@ -1071,6 +1403,14 @@ impl HubView {
                 this.opening_session = None;
                 match holder {
                 Some(holder) => {
+                    // Nothing opens, so no command is typed into it later.
+                    if this
+                        .pending_command
+                        .as_ref()
+                        .is_some_and(|(file, _)| *file == session)
+                    {
+                        this.pending_command = None;
+                    }
                     this.notice = Some((format!(
                         "This session is open in {holder}. Close it there first: pi does not protect a session file from two writers."
                     ), Color::Warning));
@@ -1120,15 +1460,23 @@ impl HubView {
             .pending_reveal
             .take_if(|(file, _)| session.as_deref() == Some(file.as_path()))
             .map(|(_, line)| line);
+        let command = self
+            .pending_command
+            .take_if(|(file, _)| session.as_deref() == Some(file.as_path()))
+            .map(|(_, text)| text);
         let view = cx.new(|cx| ChatView::new(workspace_path, session, installation, plugins, cx));
         if let Some(line) = reveal {
             view.update(cx, |view, cx| view.reveal_line(line, cx));
+        }
+        if let Some(text) = command {
+            view.update(cx, |view, cx| view.type_command(&text, cx));
         }
         let subscription = cx.subscribe(&view, Self::on_chat_event);
         let entry = self.entry_mut(workspace)?;
         entry.expanded = true;
         entry.chats.push(OpenChat {
             view: view.clone(),
+            opened_for_routine: false,
             _subscription: subscription,
         });
         self.report_session_state(&view, cx);
@@ -1620,7 +1968,17 @@ impl HubView {
     fn activate(&mut self, view: Entity<ChatView>, cx: &mut Context<Self>) {
         self.settings_active = false;
         self.search_open = false;
-        self.active_chat = Some(view);
+        self.active_chat = Some(view.clone());
+        // The user chose this chat: no routine closes it when its run ends.
+        for open in self
+            .workspaces
+            .iter_mut()
+            .flat_map(|entry| entry.chats.iter_mut())
+        {
+            if open.view == view {
+                open.opened_for_routine = false;
+            }
+        }
         self.focus_active_chat = true;
         self.notice = None;
         cx.notify();
@@ -1645,7 +2003,21 @@ impl HubView {
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.start_chat(&workspace, None, cx);
             }
+            ChatEvent::Routine { arguments } => self.routine_command(&chat, arguments, cx),
             ChatEvent::Settled => {
+                // A session opened only for a routine's run is closed again,
+                // once that run had its turn.
+                if self.active_chat.as_ref() != Some(&chat)
+                    && !chat.read(cx).routine_pending()
+                    && self.workspaces.iter().any(|entry| {
+                        entry
+                            .chats
+                            .iter()
+                            .any(|open| open.view == chat && open.opened_for_routine)
+                    })
+                {
+                    self.close_chat(&chat, cx);
+                }
                 // The run is written to disk now; refresh titles and order.
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.load_sessions(&workspace, cx);
@@ -1687,6 +2059,7 @@ impl HubView {
             "treePreviewHeight": cx.global::<TreePreviewHeight>().0,
             "docks": self.docks.to_json(),
             "hiddenSessions": self.hidden_sessions.iter().collect::<Vec<_>>(),
+            "routines": self.routines.iter().map(routines::to_json).collect::<Vec<_>>(),
             "workspaces": self.workspaces.iter().map(|entry| json!({
                 "path": entry.path,
                 "expanded": entry.expanded,
@@ -2633,6 +3006,10 @@ impl HubView {
     /// Session rows of a workspace in sidebar order: open chats that are not
     /// in the listing yet (new sessions), then the listing.
     fn session_rows(&self, entry: &WorkspaceEntry, cx: &App) -> Vec<SessionRow> {
+        let routine = |file: Option<&Path>| {
+            file.and_then(|file| self.routines.iter().find(|routine| routine.session == file))
+                .cloned()
+        };
         let mut rows = Vec::new();
         for chat in &entry.chats {
             let view = chat.view.read(cx);
@@ -2648,6 +3025,7 @@ impl HubView {
                     file: view.session_file().map(Path::to_path_buf),
                     age: None,
                     hidden: false,
+                    routine: routine(view.session_file()),
                 });
             }
         }
@@ -2670,6 +3048,7 @@ impl HubView {
                 age: Some(sessions::relative_age(summary.modified)),
                 // The session being worked on stays visible even if hidden.
                 hidden: self.hidden_sessions.contains(&summary.path) && !is_active,
+                routine: routine(Some(summary.path.as_path())),
             });
         }
         rows
@@ -2833,11 +3212,49 @@ impl HubView {
                 .children(close_button),
         };
 
+        // A clock next to the title: the session has a routine. A click opens
+        // the session's menu, where the routine is managed.
+        let routine_mark = row.routine.as_ref().map(|routine| {
+            let text = if routine.paused {
+                format!("Routine paused: {}", routine.schedule.label())
+            } else {
+                format!(
+                    "Routine: {}. Next run {}.",
+                    routine.schedule.label(),
+                    routines::countdown(routine.next_run())
+                )
+            };
+            IconButton::new(
+                ElementId::Name(format!("session-routine:{}", row.id).into()),
+                IconName::Clock,
+            )
+            .size(ButtonSize::Compact)
+            .icon_size(IconSize::XSmall)
+            .icon_color(if routine.paused {
+                Color::Placeholder
+            } else {
+                Color::Accent
+            })
+            .tooltip(Tooltip::text(text))
+            .on_click(cx.listener({
+                let row = row.clone();
+                move |this, _, window, cx| {
+                    this.session_menu = Some(SessionMenu {
+                        row: row.clone(),
+                        position: window.mouse_position(),
+                    });
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+        });
+
         let item = ListItem::new(row.id.clone())
             .indent_level(1)
             .toggle_state(is_active)
             .start_slot(div().w(px(12.)).flex().justify_center().child(marker))
             .child(title)
+            .children(routine_mark)
             .on_click(on_click);
         item.when_some(row.age.clone(), |item, age| {
             item.end_slot(
@@ -2945,6 +3362,95 @@ impl HubView {
             }
         }));
 
+        let routine = self
+            .routines
+            .iter()
+            .find(|routine| row.file.as_ref() == Some(&routine.session));
+        let mut routine_items: Vec<AnyElement> = Vec::new();
+        match routine {
+            Some(routine) => {
+                let session = routine.session.clone();
+                routine_items.push(
+                    item(
+                        "menu-routine-run",
+                        IconName::Clock,
+                        "Run routine now",
+                        Color::Default,
+                        !running,
+                    )
+                    .on_click(cx.listener({
+                        let session = session.clone();
+                        move |this, _, _, cx| {
+                            this.session_menu = None;
+                            this.run_routine(&session, cx);
+                        }
+                    }))
+                    .into_any_element(),
+                );
+                let paused = routine.paused;
+                routine_items.push(
+                    item(
+                        "menu-routine-pause",
+                        IconName::Pause,
+                        if paused {
+                            "Resume routine"
+                        } else {
+                            "Pause routine"
+                        },
+                        Color::Default,
+                        true,
+                    )
+                    .on_click(cx.listener({
+                        let session = session.clone();
+                        move |this, _, _, cx| {
+                            this.session_menu = None;
+                            this.set_routine_paused(&session, !paused, cx);
+                        }
+                    }))
+                    .into_any_element(),
+                );
+                routine_items.push(
+                    item(
+                        "menu-routine-remove",
+                        IconName::Close,
+                        "Remove routine",
+                        Color::Error,
+                        true,
+                    )
+                    .on_click(cx.listener({
+                        let session = session.clone();
+                        move |this, _, _, cx| {
+                            this.session_menu = None;
+                            this.routines.retain(|routine| routine.session != session);
+                            this.notice = Some(("Routine removed.".to_string(), Color::Default));
+                            this.save(cx);
+                            this.arm_routines(cx);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+                );
+            }
+            None if has_file => {
+                let row = row.clone();
+                routine_items.push(
+                    item(
+                        "menu-routine-add",
+                        IconName::Clock,
+                        "Add routine…",
+                        Color::Default,
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session_menu = None;
+                        this.start_routine(row.clone(), cx);
+                    }))
+                    .into_any_element(),
+                );
+            }
+            None => {}
+        }
+
         deferred(
             anchored().position(menu.position).child(
                 v_flex()
@@ -2964,7 +3470,11 @@ impl HubView {
                     .child(rename)
                     .child(hide)
                     .children(close)
-                    .child(div().my(px(4.)).h(px(1.)).bg(colors.border_variant))
+                    .when(!routine_items.is_empty(), |this| {
+                        this.child(divider(colors.border_variant))
+                            .children(routine_items)
+                    })
+                    .child(divider(colors.border_variant))
                     .child(delete),
             ),
         )
@@ -3224,6 +3734,8 @@ impl HubView {
         match platform::move_to_trash(&file) {
             Ok(()) => {
                 self.hidden_sessions.remove(&file);
+                self.routines.retain(|routine| routine.session != file);
+                self.arm_routines(cx);
                 self.save(cx);
             }
             Err(error) => {
@@ -5315,6 +5827,11 @@ fn state_file_path() -> Option<PathBuf> {
     Some(sessions::app_data_directory()?.join("state.json"))
 }
 
+/// A thin line between groups of menu items.
+fn divider(color: gpui::Hsla) -> gpui::Div {
+    div().my(px(4.)).h(px(1.)).bg(color)
+}
+
 fn load_state(path: &Path) -> Vec<(PathBuf, bool)> {
     let Ok(bytes) = fs::read(path) else {
         return Vec::new();
@@ -5359,6 +5876,23 @@ fn load_expand_details(path: &Path) -> bool {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|state| state["expandDetails"].as_bool())
         .unwrap_or(false)
+}
+
+/// The routines saved in the state file. Their runs count from now: a run
+/// missed while the app was closed is not caught up.
+fn load_routines(path: &Path) -> Vec<Routine> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|state| state["routines"].as_array().cloned())
+        .map(|routines| {
+            let now = routines::now_ms();
+            routines
+                .iter()
+                .filter_map(|routine| routines::from_json(routine, now))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Steps are shown one by one unless the user grouped them last time.

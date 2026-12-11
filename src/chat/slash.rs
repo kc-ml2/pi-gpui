@@ -95,6 +95,12 @@ pub(super) fn builtin() -> Vec<SlashCommand> {
         command("session", "Show session info, usage and cost", None, None),
         command("copy", "Copy the last answer", None, None),
         command("export", "Export the session to HTML", None, None),
+        command(
+            "routine",
+            "Run a prompt in this session again and again while the app is open",
+            Some("<30m, hourly, daily 09:00, weekly mon 09:00> <prompt>"),
+            None,
+        ),
     ]
 }
 

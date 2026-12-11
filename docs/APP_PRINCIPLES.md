@@ -114,6 +114,8 @@ The session list is built by reading pi's session directory (read-only, matched 
 
 Extra hub features, such as schedules, a Git panel or remote machines, are discussed separately. They must never become required for opening a project and talking to pi.
 
+Routines are such a feature: a prompt that runs in one session again and again. The schedule is the app's own data, kept in the state file; each run is an ordinary message in that session, sent over the same RPC as a typed one. Routines run only while the app is open. A run missed while the app was closed, or one that finds the session busy or held by another program, is skipped: it is neither queued behind the work in progress nor caught up later.
+
 ## 6. Responsiveness is a requirement
 
 - The UI never waits synchronously for a process, the network, the filesystem or a Markdown parser.

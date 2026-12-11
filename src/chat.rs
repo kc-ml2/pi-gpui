@@ -263,6 +263,9 @@ pub enum ChatEvent {
     OpenSession { workspace: PathBuf, file: PathBuf },
     /// `/login [provider]` or `/logout`: the app's provider settings.
     Login { provider: Option<String> },
+    /// `/routine …`: the hub manages the routine that runs a prompt in this
+    /// session again and again.
+    Routine { arguments: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -587,6 +590,8 @@ pub struct ChatView {
     prompt_fields: Vec<plugin_prompt::PromptField>,
     /// Move focus to the newest prompt on the next render.
     focus_prompt: bool,
+    /// A routine's message, sent once the history finished loading.
+    deferred_prompt: Option<String>,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -730,6 +735,7 @@ impl ChatView {
             _frames_subscription: frames_subscription,
             prompt_fields: Vec::new(),
             focus_prompt: false,
+            deferred_prompt: None,
         };
         this.start_process(cx);
         this
@@ -1174,6 +1180,61 @@ impl ChatView {
         self.request_abort(cx);
     }
 
+    /// Sends `message` as if the user typed it: a routine's run. While the
+    /// history loads, the message waits for it. While pi works, the run is
+    /// refused, so runs never pile up on the one before.
+    pub fn send_text(&mut self, message: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.loading_history {
+            self.deferred_prompt = Some(message.to_string());
+            return Ok(());
+        }
+        if !matches!(self.connection, Connection::Ready(_)) {
+            return Err("pi is not running in this session".to_string());
+        }
+        if self.running
+            || self.pending_prompt
+            || self.compacting
+            || self.navigating.is_some()
+            || self.forking.is_some()
+        {
+            return Err("pi is still working in this session".to_string());
+        }
+        let previous_len = self.rows.len();
+        match self.send(json!({ "type": "prompt", "message": message })) {
+            Ok(_) => {
+                self.rows.push(Row::User {
+                    at: Some(now_ms()),
+                    text: SharedString::from(message.to_string()),
+                    steering: false,
+                    images: attachments::image_paths_in(message)
+                        .into_iter()
+                        .map(Picture::File)
+                        .collect(),
+                });
+                self.pending_prompt = true;
+                self.sync_list(previous_len, Vec::new());
+                self.list_state.reset(self.items.len());
+                cx.emit(ChatEvent::Changed);
+                cx.notify();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A routine's message still waits for the history, so its run has not
+    /// started.
+    pub fn routine_pending(&self) -> bool {
+        self.deferred_prompt.is_some()
+    }
+
+    /// Puts the start of a command in the message field, to be finished.
+    pub fn type_command(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.set_text(text.to_string(), cx));
+        cx.notify();
+    }
+
     fn request_abort(&mut self, cx: &mut Context<Self>) {
         if !self.running && !self.compacting {
             return;
@@ -1598,6 +1659,11 @@ impl ChatView {
                 self.needs_list_reset = true;
                 self.history_loaded = true;
                 self.request_stats();
+                if let Some(message) = self.deferred_prompt.take()
+                    && let Err(error) = self.send_text(&message, cx)
+                {
+                    self.push_notice(Tone::Error, format!("Routine not run: {error}"));
+                }
             }
             "get_available_models" => {
                 let mut models: Vec<ModelInfo> = data["models"]
@@ -1918,6 +1984,9 @@ impl ChatView {
             }
             "copy" => self.send_all([json!({ "type": "get_last_assistant_text" })]),
             "export" => self.send_all([json!({ "type": "export_html" })]),
+            "routine" => cx.emit(ChatEvent::Routine {
+                arguments: arguments.to_string(),
+            }),
             _ => return false,
         }
         self.sync_list(previous_len, Vec::new());

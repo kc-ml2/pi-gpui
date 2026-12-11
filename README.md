@@ -60,7 +60,7 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 ## Features
 
 - Projects and their pi sessions in a sidebar. Every open session runs its own pi, so switching never stops work.
-- Slash commands: pi's extension commands, prompt templates and skills, plus `/compact`, `/tree`, `/fork`, `/clone`, `/model`, `/new`, `/name`, `/session`, `/copy`, `/export`.
+- Slash commands: pi's extension commands, prompt templates and skills, plus `/compact`, `/tree`, `/fork`, `/clone`, `/model`, `/new`, `/name`, `/session`, `/copy`, `/export`, `/routine`.
 - Skills anywhere in a message, and several at once: type `/` in the middle of a sentence to pick one. pi itself loads a skill only from `/skill:name` at the very start; for the others the app puts their instructions before your message, the same way.
 - Side panels like Zed's docks: projects on the left; the project's files (colored by git status) and its git changes in a floating panel on the right. Right-click a panel's tab to move it to the other side; drag a panel's edge to resize it.
 - Session tree with keyboard navigation and branch summaries.
@@ -77,6 +77,7 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 - Compaction shown in the transcript with token counts and the summary.
 - Command output streams into the transcript while it runs; the log button opens the full output, live or once the command ends, even past pi's 2,000-line cut.
 - Group steps with `⌘⇧G`: a run of tool calls shows as one row with what ran and how long it took, or with what is running now. A click shows the calls. Failed calls, plugin views and questions, and links to other sessions stay visible.
+- Routines: `/routine daily 09:00 <prompt>` (also `30m`, `hourly`, `every 2h`, `weekly mon 09:00`) runs a prompt in that session again and again while the app is open. The session gets a clock in the sidebar; its menu runs the routine now, pauses it or removes it. A run missed while the app was closed, or one that finds the session busy, is skipped.
 - Nine built-in theme palettes with light and dark variants, plus your own themes (six colors are enough) and Zed themes.
 - Sessions can be renamed, hidden, closed (⌘W stops their pi, the session stays) or deleted (to the Trash).
 - Updates for pi and its extensions next to the pi version, with versions and whether this app supports the new pi. Applied with pi's own `pi update`, only when you click.

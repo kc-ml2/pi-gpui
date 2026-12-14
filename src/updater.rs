@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::pi::Version;
 
-pub const REPOSITORY: &str = "bytesbay/pi-gpui";
+pub const REPOSITORY: &str = "kc-ml2/pi-gpui";
 const BUNDLE_ID: &str = "dev.pi-gpui.app";
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
